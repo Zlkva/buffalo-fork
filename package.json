@@ -1,0 +1,21 @@
+{
+  "name": "buffalo",
+  "private": true,
+  "type": "module",
+  "description": "Virtual HLS for progressive MP4 archives on Cloudflare Workers",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "setup": "./scripts/setup.sh",
+    "typecheck": "tsc --noEmit",
+    "test:parity": "node --experimental-strip-types --no-warnings test/parity.ts",
+    "smoke": "./scripts/smoke.sh",
+    "db:migrate": "wrangler d1 migrations apply buffalo --remote",
+    "db:migrate:local": "wrangler d1 migrations apply buffalo --local"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261217.1",
+    "typescript": "^5.9.0",
+    "wrangler": "^4.176.0"
+  }
+}

@@ -1,0 +1,52 @@
+name = "buffalo"
+main = "src/index.ts"
+compatibility_date = "2025-09-01"
+workers_dev = false
+routes = [{ pattern = "buffalo.ipat8.com", custom_domain = true }]
+
+[observability]
+enabled = true
+
+# Indexing a 12-hour VOD is ~0.5 s of CPU, but give headroom for the largest files.
+[limits]
+cpu_ms = 300000
+
+[vars]
+ORIGIN = "https://archive.wubby.tv"
+# Only paths under these prefixes are served/indexed (comma-separated).
+PATH_PREFIXES = "/vods/"
+# Crawl root for the cron (must sit under PATH_PREFIXES).
+CRAWL_ROOT = "/vods/public/"
+# The cron auto-indexes files whose listing date is within this many days; older files are
+# indexed on first play or from the admin panel. Set to 0 to disable auto-indexing.
+AUTO_INDEX_DAYS = "30"
+SEGMENT_SECONDS = "6"
+
+[[r2_buckets]]
+binding = "INDEX"
+bucket_name = "buffalo-index"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "buffalo"
+database_id = "53848540-6b82-4683-ac1b-7165f84190b6"
+migrations_dir = "migrations"
+
+[[queues.producers]]
+binding = "INDEX_QUEUE"
+queue = "buffalo-index"
+
+[[queues.consumers]]
+queue = "buffalo-index"
+max_batch_size = 1
+max_batch_timeout = 1
+max_concurrency = 3
+max_retries = 2
+
+[triggers]
+# every 5 minutes: check the newest month folders; daily: full crawl of the archive
+crons = ["*/5 * * * *", "17 18 * * *"]
+
+# Secrets (wrangler secret put):
+#   ADMIN_PATH      hidden admin panel path, e.g. /_ops-7f3a9c2e
+#   ADMIN_PASSWORD  admin panel password (also keys the session cookie)
