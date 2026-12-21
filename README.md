@@ -12,7 +12,7 @@ buffalo serves every file as HLS instead, **without copying or transcoding anyth
 - Playback starts after a small playlist plus one ~5 MB segment, and a seek fetches only the
   segment it lands in.
 
-On an iPhone (iOS 18.7), against remora's virtual-faststart MP4 for the same 7.3 h file:
+On an iPhone (iOS 18.7+), against remora's virtual-faststart MP4 for the same 7.3 h file:
 
 | | first frame | mid-file seek |
 |---|---|---|
