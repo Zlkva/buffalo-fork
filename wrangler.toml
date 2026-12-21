@@ -20,7 +20,9 @@ CRAWL_ROOT = "/vods/public/"
 # The cron auto-indexes files whose listing date is within this many days; older files are
 # indexed on first play or from the admin panel. Set to 0 to disable auto-indexing.
 AUTO_INDEX_DAYS = "30"
-SEGMENT_SECONDS = "6"
+# Target segment length. ~1 GOP (keyframes are ~1.9 s apart) keeps seeks cheap. Changing it
+# rebuilds indexes gradually (30 per cron run, played files first); old versions keep serving.
+SEGMENT_SECONDS = "2"
 
 [[r2_buckets]]
 binding = "INDEX"

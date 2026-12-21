@@ -99,7 +99,10 @@ export async function enqueue(env: Env, paths: string[], reason: string): Promis
 }
 
 /** Picks up work for the queue: recent new files, failed retries, and abandoned runs. */
-export async function schedule(env: Env): Promise<{ auto: number; retried: number; stale: number }> {
+/** Ready files indexed with older segmenting are rebuilt this many per cron run. */
+const RESEGMENT_PER_RUN = 30;
+
+export async function schedule(env: Env): Promise<{ auto: number; retried: number; stale: number; resegment: number }> {
   const now = Date.now();
   const days = Number(env.AUTO_INDEX_DAYS) || 0;
   const rows = async (sql: string, ...args: unknown[]) => (await env.DB.prepare(sql).bind(...args).all<{ path: string; modified: string | null }>()).results;
@@ -120,8 +123,14 @@ export async function schedule(env: Env): Promise<{ auto: number; retried: numbe
     )
   ).map((r) => r.path);
 
+  const seg = Number(env.SEGMENT_SECONDS) || 6;
+  const resegment = (
+    await rows("SELECT path FROM files WHERE status = 'ready' AND (segment_seconds IS NULL OR segment_seconds != ?) ORDER BY last_play DESC LIMIT ?", seg, RESEGMENT_PER_RUN)
+  ).map((r) => r.path);
+
   if (auto.length) await enqueue(env, auto, "auto");
+  if (resegment.length) await enqueue(env, resegment, "resegment");
   if (retried.length) await enqueue(env, retried, "retry");
   if (stale.length) await enqueue(env, stale, "stale");
-  return { auto: auto.length, retried: retried.length, stale: stale.length };
+  return { auto: auto.length, retried: retried.length, stale: stale.length, resegment: resegment.length };
 }

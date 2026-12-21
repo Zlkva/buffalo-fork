@@ -62,7 +62,8 @@ cron daily ─► full crawl (marks removed files gone, prunes old events)
     70 MB peak for the largest files, within the Worker's 128 MB.
   - Writes `segments.bin` to R2 as a stream, in two passes: the first measures it, the second writes it.
   - A 12-hour file takes about 0.5 s of CPU. Wall time is mostly downloading the `moov`.
-  - Its output is byte-identical to the reference prototype's (`npm run test:parity`).
+  - With `SEGMENT_SECONDS=6` and the cut tolerance set to 1.0, its output is byte-identical to the
+    reference prototype's (`npm run test:parity`). Served packets match the source exactly.
 - **Segments** (`src/vhls/boxes.ts`) use one `moof`+`mdat` per contiguous run of samples, the CMAF
   chunk shape. That's the layout iOS accepts; Apple's decoder rejects multiple `trun` boxes per `traf`.
 - **Edit lists:** a leading empty edit (common in the 2023–24 files) becomes a decode-time shift,
@@ -73,8 +74,8 @@ cron daily ─► full crawl (marks removed files gone, prunes old events)
 
 | binding | what it holds |
 |---|---|
-| `INDEX` (R2 `buffalo-index`) | `v1/<path>/meta.json` and `v1/<path>/<ver>/{segments.bin, segtab.bin, init.mp4, index.m3u8}` |
-| `DB` (D1 `buffalo`) | catalog of files + status, crawl state, activity log |
+| `INDEX` (R2 `buffalo-index`) | `v1/<path>/meta.json` and `v1/<path>/<ver>/{meta.json, segments.bin, segtab.bin, init.mp4, index.m3u8}` |
+| `DB` (D1 `buffalo`) | catalog of files + status, retired index versions, crawl state, activity log |
 | `INDEX_QUEUE` (Queue `buffalo-index`) | one message per file to index |
 
 ## Setup and deploy
@@ -125,7 +126,24 @@ discovered by probing.
 | `PATH_PREFIXES` | `/vods/` | only these paths are served or indexed |
 | `CRAWL_ROOT` | `/vods/public/` | listing the crons crawl |
 | `AUTO_INDEX_DAYS` | `30` | the cron auto-indexes files listed within this many days. Older files index on first play, or via **Queue all new** in the admin panel. `0` disables auto-indexing. |
-| `SEGMENT_SECONDS` | `6` | target segment length (cuts land on the next keyframe) |
+| `SEGMENT_SECONDS` | `2` | target segment length. A segment is cut at the first keyframe ≥ 80% of the target, so `2` gives one GOP (~1.9 s) per segment, which keeps seeks cheap. |
+
+### Changing the segment length
+
+Changing `SEGMENT_SECONDS` (or an index-format change) makes existing indexes **stale**. They're
+rebuilt gradually, with no downtime:
+
+- **While a file waits,** stale indexes keep serving. A playlist request for a stale file also queues
+  its rebuild.
+- **The 5-minute cron** rebuilds 30 stale files per run, most recently played first. The admin panel
+  shows how many are left.
+- **The segment length is part of `<ver>`**, so rebuilt segments get new immutable URLs.
+- **Replaced versions stay servable for 24 hours** (`retired_versions` in D1) for viewers still on
+  the old playlist. After that, the cron deletes their R2 objects.
+
+At 2 s instead of 6 s, the index grows only ~2% (it's dominated by per-sample data). Playlists
+triple in length, though: a 12 h one is ~0.9 MB raw. Cloudflare doesn't compress the HLS content
+type by default, so the Worker compresses playlists itself; a 12 h playlist is ~3 KB with Brotli.
 
 ### Backfilling the whole archive
 

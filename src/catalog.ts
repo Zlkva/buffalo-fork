@@ -31,6 +31,7 @@ export interface FileRow {
   index_ms: number | null;
   plays: number;
   last_play: number | null;
+  segment_seconds: number | null;
 }
 
 export interface Listed {
@@ -111,10 +112,10 @@ export async function tryLock(env: Env, path: string): Promise<boolean> {
 export async function markReady(env: Env, path: string, meta: IndexMeta, ms: number): Promise<void> {
   await env.DB.prepare(
     `UPDATE files SET status = 'ready', status_at = ?1, error = NULL, attempts = 0, version = ?2, size = ?3, etag = ?4, duration = ?5,
-       segments = ?6, index_bytes = ?7, codecs = ?8, resolution = ?9, warnings = ?10, indexed_at = ?1, index_ms = ?11 WHERE path = ?12`,
+       segments = ?6, index_bytes = ?7, codecs = ?8, resolution = ?9, warnings = ?10, indexed_at = ?1, index_ms = ?11, segment_seconds = ?13 WHERE path = ?12`,
   )
     .bind(Date.now(), meta.version, meta.size, meta.etag, meta.duration, meta.segments, meta.indexBytes, meta.codecs, meta.resolution,
-      meta.warnings.length ? meta.warnings.join("; ") : null, ms, path)
+      meta.warnings.length ? meta.warnings.join("; ") : null, ms, path, meta.segmentSeconds)
     .run();
 }
 

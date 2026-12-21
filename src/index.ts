@@ -10,7 +10,8 @@ import { route } from "./paths.ts";
 import { handlePublic, robots } from "./public.ts";
 import { handleAdmin } from "./admin/routes.ts";
 import { crawl, schedule } from "./crawl.ts";
-import { indexFile } from "./indexing.ts";
+import { indexFile, pruneRetired } from "./indexing.ts";
+import { icon } from "./favicon.ts";
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
@@ -22,6 +23,8 @@ export default {
 
     if (request.method === "OPTIONS") return preflight();
     if (url.pathname === "/robots.txt") return withCors(robots());
+    const ic = icon(url.pathname);
+    if (ic) return withCors(ic);
     if (request.method !== "GET" && request.method !== "HEAD") return withCors(text("Method not allowed", 405, { Allow: "GET, HEAD, OPTIONS" }));
 
     const r = route(env, url.pathname);
@@ -39,8 +42,9 @@ export default {
     const full = event.cron === "17 18 * * *";
     const res = await crawl(env, full ? "full" : "recent");
     const sched = await schedule(env);
+    const pruned = await pruneRetired(env);
     if (full) await env.DB.prepare("DELETE FROM events WHERE at < ?").bind(Date.now() - 14 * 86400_000).run();
-    console.log(JSON.stringify({ cron: event.cron, ...res, ...sched }));
+    console.log(JSON.stringify({ cron: event.cron, ...res, ...sched, pruned }));
   },
 
   async queue(batch: MessageBatch<IndexJob>, env: Env): Promise<void> {

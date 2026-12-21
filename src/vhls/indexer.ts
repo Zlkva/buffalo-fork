@@ -7,7 +7,14 @@
 
 import { box, fullbox, u32, concat, SYNC_BIT, SAMPLE_BYTES, RECORD_HEADER, TRACK_HEADER } from "./boxes.ts";
 
-export const INDEX_FORMAT = 1;
+// 2: segment cuts allow CUT_TOLERANCE; segment length is part of the version token.
+export const INDEX_FORMAT = 2;
+/**
+ * A segment is cut at the first keyframe at least CUT_TOLERANCE x target after its start.
+ * Keyframes in the archive are ~1.9 s apart, so a 2 s target gives one GOP per segment
+ * (a strict >= 2 s rule would cut every second keyframe and double segment length).
+ */
+export const CUT_TOLERANCE = 0.8;
 
 export interface RangeSource {
   size: number;
@@ -17,7 +24,8 @@ export interface RangeSource {
 
 export interface IndexMeta {
   format: number;
-  version: string; // segment/init URL path component; changes whenever the source changes
+  version: string; // segment/init URL path component; changes whenever the source or segmenting changes
+  segmentSeconds: number;
   src: string;
   etag: string | null;
   size: number;
@@ -475,7 +483,7 @@ async function segment(buf: Uint8Array, tracks: Track[], targetSeconds: number, 
     if (vc.sync && vc.dts >= nextCut && vb.count > 0) await close(vc.dts, false);
     if (vb.count === 0) {
       segStart = vc.dts;
-      nextCut = vc.dts + targetSeconds * video.timescale;
+      nextCut = vc.dts + CUT_TOLERANCE * targetSeconds * video.timescale;
     }
     vb.push(vc);
     vc.next();
@@ -608,6 +616,7 @@ export async function indexMp4(
   const meta: IndexMeta = {
     format: INDEX_FORMAT,
     version: opts.version,
+    segmentSeconds: target,
     src: opts.srcUrl,
     etag: opts.etag,
     size: src.size,
@@ -661,8 +670,8 @@ export async function indexMp4(
 }
 
 /** Short, URL-safe token identifying one indexed state of a source file. */
-export async function versionToken(etag: string | null, size: number): Promise<string> {
-  const data = new TextEncoder().encode(`${INDEX_FORMAT}|${etag ?? ""}|${size}`);
+export async function versionToken(etag: string | null, size: number, segmentSeconds: number): Promise<string> {
+  const data = new TextEncoder().encode(`${INDEX_FORMAT}|${etag ?? ""}|${size}|${segmentSeconds}`);
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
   return [...digest.subarray(0, 6)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }

@@ -49,17 +49,20 @@ async function api(route: string, request: Request, env: Env, ctx: ExecutionCont
   const db = env.DB;
   switch (route) {
     case "/summary": {
-      const [byStatus, totals, dirs, events, recent, full] = await Promise.all([
+      const seg = Number(env.SEGMENT_SECONDS) || 6;
+      const [byStatus, totals, dirs, events, recent, full, stale] = await Promise.all([
         db.prepare("SELECT status, COUNT(*) AS n FROM files GROUP BY status").all<{ status: string; n: number }>(),
         db.prepare("SELECT COUNT(*) AS files, SUM(duration) AS seconds, SUM(index_bytes) AS index_bytes, SUM(segments) AS segments, SUM(plays) AS plays, AVG(index_ms) AS avg_ms FROM files WHERE status = 'ready'").first(),
         db.prepare("SELECT dir, COUNT(*) AS files, SUM(status = 'ready') AS ready FROM files WHERE status != 'gone' GROUP BY dir").all<{ dir: string; files: number; ready: number }>(),
         db.prepare("SELECT at, kind, path, detail FROM events ORDER BY id DESC LIMIT 40").all(),
         catalog.getState(env, "crawl_recent"),
         catalog.getState(env, "crawl_full"),
+        db.prepare("SELECT COUNT(*) AS n FROM files WHERE status = 'ready' AND (segment_seconds IS NULL OR segment_seconds != ?)").bind(seg).first<{ n: number }>(),
       ]);
       return json({
         status: Object.fromEntries(byStatus.results.map((r) => [r.status, r.n])),
         totals,
+        stale: stale?.n ?? 0,
         dirs: dirs.results,
         events: events.results,
         crawl: { recent, full },
