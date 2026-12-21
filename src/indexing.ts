@@ -80,6 +80,21 @@ export async function indexFile(env: Env, path: string, reason: string): Promise
       throw e;
     }
     await put;
+    // head.bin: ftyp + moov with shifted chunk offsets, for the faststart MP4. Streamed the same
+    // way; it patches the moov in place, which is why it runs only after segments.bin is done.
+    if (res.meta.faststart) {
+      const fs = new FixedLengthStream(res.meta.faststart.headLen);
+      const headPut = env.INDEX.put(`${prefix}/${version}/head.bin`, fs.readable);
+      const hw = fs.writable.getWriter();
+      try {
+        await res.writeFaststart((c) => hw.write(c));
+        await hw.close();
+      } catch (e) {
+        await hw.abort(e).catch(() => {});
+        throw e;
+      }
+      await headPut;
+    }
     await Promise.all([
       env.INDEX.put(`${prefix}/${version}/segtab.bin`, res.segtab),
       env.INDEX.put(`${prefix}/${version}/init.mp4`, res.init, { httpMetadata: { contentType: "video/mp4" } }),
@@ -148,7 +163,7 @@ export async function deleteIndex(env: Env, path: string): Promise<void> {
 }
 
 /** Queues a re-index of a ready file once (a no-op if it's already queued or indexing). */
-async function queueRebuild(env: Env, path: string): Promise<void> {
+export async function queueRebuild(env: Env, path: string): Promise<void> {
   const r = await env.DB.prepare("UPDATE files SET status = 'queued', status_at = ? WHERE path = ? AND status = 'ready'").bind(Date.now(), path).run();
   if ((r.meta.changes ?? 0) === 1) await env.INDEX_QUEUE.send({ path, reason: "resegment (played)" });
 }

@@ -12,7 +12,7 @@ buffalo serves every file as HLS instead, **without copying or transcoding anyth
 - Playback starts after a small playlist plus one ~5 MB segment, and a seek fetches only the
   segment it lands in.
 
-On an iPhone (iOS 18.7+), against remora's virtual-faststart MP4 for the same 7.3 h file:
+On an iPhone (iOS 18.7), against remora's virtual-faststart MP4 for the same 7.3 h file:
 
 | | first frame | mid-file seek |
 |---|---|---|
@@ -26,13 +26,33 @@ buffalo mirrors the origin's paths (`ORIGIN` + `PATH_PREFIXES` in `wrangler.toml
 
 | request | response |
 |---|---|
-| `/vods/public/sep_2025/<name>.mp4` | `302` → `<name>.m3u8` (files that can't be indexed are passed through instead) |
+| `/vods/public/sep_2025/<name>.mp4` | HLS-capable clients: `302` → `<name>.m3u8`. Everyone else: the MP4, as a faststart file once indexed (see below) |
 | `/vods/public/sep_2025/<name>.m3u8` | multivariant playlist; **indexes the file on first play** |
 | `…/<name>.hls/index.m3u8` | media playlist |
 | `…/<name>.hls/<ver>/init.mp4` | init segment (immutable) |
 | `…/<name>.hls/<ver>/f/<n>.m4s` | media segment *n* (immutable) |
 | `/robots.txt` | `Disallow: /` |
 | anything else | `404` |
+
+### One `.mp4` URL for every client
+
+A player can keep pointing at the `.mp4` URL (`<hls-video src="….mp4">` in media-chrome). buffalo
+decides per request, from `User-Agent` and `Sec-Fetch-Dest` (responses carry `Vary` on both):
+
+| Requester | Gets |
+|---|---|
+| hls.js (`Sec-Fetch-Dest: empty`) in any browser | `302` → HLS |
+| Apple's media stack (`AppleCoreMedia`: iPhone, iPad, Mac, AirPlay) | `302` → HLS |
+| `<video>` in Safari, any iOS browser, Android Chrome, Chrome/Edge 142+ | `302` → HLS |
+| `<video>` in Firefox or older Chrome, Chromecast (`CrKey`), tabs/downloads, VLC, curl | the MP4 |
+| anything, with `?raw` | the MP4 |
+
+The MP4 is a **virtual faststart** file once the file is indexed: `head.bin` (ftyp + the moov
+with its chunk offsets shifted) from R2, then the origin's mdat by Range. Same size, seekable,
+downloadable; responses carry `X-Buffalo: faststart`. Before indexing (the first MP4 play
+queues it), or if the origin file no longer matches the index, the origin file is passed
+through untouched. Files that failed or can't be indexed always get the MP4, never HLS.
+
 
 - **CORS** is the same as remora's: `*`, with `Range` allowed and `Content-Range`/`ETag` exposed.
 - **`<ver>`** is derived from the source's ETag and size, so a replaced source file gets new segment
@@ -74,7 +94,7 @@ cron daily ─► full crawl (marks removed files gone, prunes old events)
 
 | binding | what it holds |
 |---|---|
-| `INDEX` (R2 `buffalo-index`) | `v1/<path>/meta.json` and `v1/<path>/<ver>/{meta.json, segments.bin, segtab.bin, init.mp4, index.m3u8}` |
+| `INDEX` (R2 `buffalo-index`) | `v1/<path>/meta.json` and `v1/<path>/<ver>/{meta.json, segments.bin, segtab.bin, init.mp4, index.m3u8, head.bin}` |
 | `DB` (D1 `buffalo`) | catalog of files + status, retired index versions, crawl state, activity log |
 | `INDEX_QUEUE` (Queue `buffalo-index`) | one message per file to index |
 
@@ -123,7 +143,7 @@ discovered by probing.
 | var | default | meaning |
 |---|---|---|
 | `ORIGIN` | `https://archive.wubby.tv` | where source files live |
-| `PATH_PREFIXES` | `/vods/` | only these paths are served or indexed |
+| `PATH_PREFIXES` | `/vods/public/` | only these paths are served or indexed |
 | `CRAWL_ROOT` | `/vods/public/` | listing the crons crawl |
 | `AUTO_INDEX_DAYS` | `30` | the cron auto-indexes files listed within this many days. Older files index on first play, or via **Queue all new** in the admin panel. `0` disables auto-indexing. |
 | `SEGMENT_SECONDS` | `2` | target segment length. A segment is cut at the first keyframe ≥ 80% of the target, so `2` gives one GOP (~1.9 s) per segment, which keeps seeks cheap. |

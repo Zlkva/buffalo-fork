@@ -4,7 +4,9 @@ import type { Env } from "./env.ts";
 import { origin } from "./env.ts";
 import * as catalog from "./catalog.ts";
 import { HttpError, bytesResponse, notFound, parseRange, text } from "./http.ts";
-import { ensureIndexed, loadMeta, loadVersionMeta } from "./indexing.ts";
+import { ensureIndexed, isStale, loadMeta, loadVersionMeta, queueRebuild } from "./indexing.ts";
+import type { Faststart, IndexMeta } from "./vhls/indexer.ts";
+import type { FileRow } from "./catalog.ts";
 import { keyPrefix, masterUrl, mediaRelative, originUrl, type Route } from "./paths.ts";
 import { clipPlan, parseRecord, planSegment } from "./vhls/boxes.ts";
 import { passthrough, streamPlan } from "./origin.ts";
@@ -55,11 +57,16 @@ function pendingResponse() {
 export async function handlePublic(request: Request, env: Env, ctx: ExecutionContext, r: Route): Promise<Response> {
   switch (r.kind) {
     case "mp4": {
-      // Files that can't be indexed (e.g. already fragmented) are passed through as-is.
-      const row = await catalog.getFile(env, r.path);
-      if (row?.status === "unsupported") return passthrough(request, originUrl(origin(env), r.path));
       const u = new URL(request.url);
-      return new Response(null, { status: 302, headers: { Location: masterUrl(r.path) + u.search, "Cache-Control": "public, max-age=300" } });
+      const row = await catalog.getFile(env, r.path);
+      // One URL for every client: players that can play HLS are sent to it, everything else
+      // (Firefox's plain <video>, Chromecast, downloads, VLC, curl) gets an MP4. ?raw opts out.
+      if (!u.searchParams.has("raw") && wantsHls(request) && hlsServable(row)) {
+        return new Response(null, { status: 302, headers: { Location: masterUrl(r.path) + u.search, "Cache-Control": "private, max-age=300", Vary: VARY } });
+      }
+      const res = await serveMp4(request, env, ctx, r.path, row);
+      res.headers.set("Vary", VARY);
+      return res;
     }
 
     case "master": {
@@ -197,6 +204,115 @@ async function serveSegment(request: Request, env: Env, ctx: ExecutionContext, p
     return new Response(toClient, { status, headers });
   }
   return new Response(body, { status, headers });
+}
+
+// ---------------------------------------------------------------- .mp4: HLS or MP4 per client
+
+// The answer for a .mp4 URL depends on these, so no cache may hand one client's answer to another.
+const VARY = "User-Agent, Sec-Fetch-Dest";
+
+/**
+ * True for requests from something that plays HLS: hls.js (a fetch/XHR, Sec-Fetch-Dest: empty),
+ * Apple's media stack (iPhone, iPad, Mac, AirPlay, which identifies itself as AppleCoreMedia),
+ * or a <video> element in a browser with built-in HLS. Unknown requesters get the MP4, so the
+ * failure mode is "what the archive serves today", never a broken player.
+ */
+export function wantsHls(request: Request): boolean {
+  const ua = request.headers.get("User-Agent") ?? "";
+  const dest = request.headers.get("Sec-Fetch-Dest");
+  if (/CrKey/.test(ua)) return false; // Chromecast receiver: the player tells it to expect video/mp4
+  if (/^AppleCoreMedia\//.test(ua)) return true;
+  if (dest === "empty") return true;
+  if (dest === "video" || dest === "audio") return nativeHls(ua);
+  return false; // tabs and downloads (document), tools without Sec-Fetch headers
+}
+
+function nativeHls(ua: string): boolean {
+  if (/iPhone|iPad|iPod/.test(ua)) return true; // every iOS browser is WebKit
+  if (/Firefox\//.test(ua)) return false;
+  if (/Android/.test(ua) && /Chrome\//.test(ua)) return true; // Android Chromium has had HLS for years
+  const chrome = /(?:Chrome|Chromium)\/(\d+)/.exec(ua);
+  if (chrome) return Number(chrome[1]) >= 142; // desktop Chrome/Edge: built-in HLS since 142
+  return /Version\/\d+[\d.]* (?:Mobile\/\S+ )?Safari\//.test(ua); // Safari (incl. iPadOS's desktop UA)
+}
+
+// Files that failed or can't be indexed get the MP4 instead: never worse than the archive.
+const hlsServable = (row: FileRow | null) => row?.status !== "unsupported" && row?.status !== "failed" && row?.status !== "gone";
+
+async function serveMp4(request: Request, env: Env, ctx: ExecutionContext, path: string, row: FileRow | null): Promise<Response> {
+  const url = originUrl(origin(env), path);
+  const meta = await loadMeta(env, path);
+  if (meta?.faststart) {
+    const res = await serveFaststart(request, env, path, meta, meta.faststart);
+    if (res) return res;
+    // the origin file changed under the index: serve it as-is and re-index
+    ctx.waitUntil(queueRebuild(env, path).catch(() => {}));
+  } else if (meta) {
+    // indexed before faststart existed (or the file can't have one): rebuild if it's out of date
+    if (isStale(env, meta)) ctx.waitUntil(queueRebuild(env, path).catch(() => {}));
+  } else if (row?.status === "new") {
+    // not indexed yet: index it in the background so the next play gets the faststart MP4
+    const claimed = await env.DB.prepare("UPDATE files SET status = 'queued', status_at = ? WHERE path = ? AND status = 'new'").bind(Date.now(), path).run();
+    if ((claimed.meta.changes ?? 0) === 1) ctx.waitUntil(env.INDEX_QUEUE.send({ path, reason: "mp4 play" }));
+  }
+  return passthrough(request, url);
+}
+
+/**
+ * The virtual faststart MP4: [head.bin from R2][the origin's mdat, by Range]. Returns null when
+ * the head is missing or the origin no longer matches the index (caller falls back).
+ */
+async function serveFaststart(request: Request, env: Env, path: string, meta: IndexMeta, f: Faststart): Promise<Response | null> {
+  const total = f.size;
+  const headers = new Headers({
+    "Content-Type": "video/mp4",
+    "Accept-Ranges": "bytes",
+    ETag: `"fs-${meta.version}"`,
+    "Cache-Control": "public, max-age=86400",
+    "X-Buffalo": "faststart",
+  });
+  const range = parseRange(request.headers.get("Range"), total);
+  if (range === "bad") {
+    headers.set("Content-Range", `bytes */${total}`);
+    return new Response(null, { status: 416, headers });
+  }
+  const [start, end] = range ?? [0, total - 1];
+  const length = end - start + 1;
+  headers.set("Content-Length", String(length));
+  if (range) headers.set("Content-Range", `bytes ${start}-${end}/${total}`);
+  const status = range ? 206 : 200;
+  if (request.method === "HEAD") return new Response(null, { status, headers });
+
+  const bodies: ReadableStream[] = [];
+  if (start < f.headLen) {
+    const hEnd = Math.min(end, f.headLen - 1);
+    const obj = await env.INDEX.get(`${keyPrefix(path)}/${meta.version}/head.bin`, { range: { offset: start, length: hEnd - start + 1 } });
+    if (!obj) return null;
+    bodies.push(obj.body);
+  }
+  if (end >= f.headLen) {
+    const oStart = f.mdatStart + Math.max(start, f.headLen) - f.headLen;
+    const oEnd = f.mdatStart + end - f.headLen;
+    const o = await fetch(originUrl(origin(env), path), { headers: { Range: `bytes=${oStart}-${oEnd}` } });
+    if (o.status !== 206 || o.headers.get("Content-Range") !== `bytes ${oStart}-${oEnd}/${meta.size}`) {
+      await o.body?.cancel().catch(() => {});
+      for (const b of bodies) await b.cancel().catch(() => {});
+      return null;
+    }
+    bodies.push(o.body!);
+  }
+  const { readable, writable } = new FixedLengthStream(length);
+  void (async () => {
+    try {
+      for (const b of bodies) await b.pipeTo(writable, { preventClose: true });
+      await writable.close();
+    } catch (e) {
+      // the viewer hung up (players routinely drop "bytes=0-" once they have the moov)
+      for (const b of bodies) b.cancel().catch(() => {});
+      writable.abort(e).catch(() => {});
+    }
+  })();
+  return new Response(readable, { status, headers });
 }
 
 export const robots = () => text("User-agent: *\nDisallow: /\n", 200, { "Cache-Control": "public, max-age=86400" });

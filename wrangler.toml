@@ -14,7 +14,7 @@ cpu_ms = 300000
 [vars]
 ORIGIN = "https://archive.wubby.tv"
 # Only paths under these prefixes are served/indexed (comma-separated).
-PATH_PREFIXES = "/vods/"
+PATH_PREFIXES = "/vods/public/"
 # Crawl root for the cron (must sit under PATH_PREFIXES).
 CRAWL_ROOT = "/vods/public/"
 # The cron auto-indexes files whose listing date is within this many days; older files are

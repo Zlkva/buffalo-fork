@@ -8,7 +8,7 @@
 import { box, fullbox, u32, concat, SYNC_BIT, SAMPLE_BYTES, RECORD_HEADER, TRACK_HEADER } from "./boxes.ts";
 
 // 2: segment cuts allow CUT_TOLERANCE; segment length is part of the version token.
-export const INDEX_FORMAT = 2;
+export const INDEX_FORMAT = 3; // 3: adds the faststart head
 /**
  * A segment is cut at the first keyframe at least CUT_TOLERANCE x target after its start.
  * Keyframes in the archive are ~1.9 s apart, so a 2 s target gives one GOP per segment
@@ -40,6 +40,25 @@ export interface IndexMeta {
   indexBytes: number;
   warnings: string[];
   indexedAt: string;
+  /** Present when the file can also be served as a faststart MP4 (see writeFaststart). */
+  faststart?: Faststart | null;
+}
+
+/**
+ * Layout of the virtual faststart MP4: [bytes before mdat][moov with chunk offsets shifted][mdat].
+ * The first headLen bytes come from head.bin in R2; the rest is the origin's mdat, unchanged.
+ */
+export interface Faststart {
+  headLen: number;
+  mdatStart: number; // origin offset of the mdat box (its header included)
+  mdatSize: number;
+  size: number; // total size of the virtual file
+}
+
+export interface TopBox {
+  type: string;
+  off: number;
+  size: number;
 }
 
 export interface IndexResult {
@@ -50,6 +69,11 @@ export interface IndexResult {
   segmentsLength: number;
   /** Second pass: emits segments.bin in chunks (exactly segmentsLength bytes). */
   writeSegments(sink: (chunk: Uint8Array) => Promise<void>): Promise<void>;
+  /**
+   * Emits head.bin (exactly meta.faststart.headLen bytes). Patches the moov in place, so call it
+   * only after writeSegments has finished, and only when meta.faststart is set.
+   */
+  writeFaststart(sink: (chunk: Uint8Array) => Promise<void>): Promise<void>;
 }
 
 export class UnsupportedFile extends Error {}
@@ -89,7 +113,7 @@ function child(buf: Uint8Array, parent: Box, ...path: string[]): Box | undefined
 }
 
 /** Finds the moov with a few small range reads, then loads it in one read. */
-export async function loadMoov(src: RangeSource): Promise<Uint8Array> {
+export async function loadMoov(src: RangeSource, layout: TopBox[] = []): Promise<Uint8Array> {
   let o = 0;
   while (o + 8 <= src.size) {
     const h = await src.read(o, Math.min(16, src.size - o));
@@ -99,6 +123,7 @@ export async function loadMoov(src: RangeSource): Promise<Uint8Array> {
     if (size === 1) size = Number(dv.getBigUint64(8));
     else if (size === 0) size = src.size - o;
     if (size < 8) throw new UnsupportedFile(`bad top-level box ${type} at ${o}`);
+    layout.push({ type, off: o, size });
     if (type === "moof") throw new UnsupportedFile("already fragmented (has moof); serve as-is");
     if (type === "moov") {
       if (size > 200e6) throw new UnsupportedFile(`moov is ${size} bytes`);
@@ -114,6 +139,7 @@ export async function loadMoov(src: RangeSource): Promise<Uint8Array> {
         if (ns === 1) ns = Number(nd.getBigUint64(8));
         else if (ns === 0) break;
         if (ns < 8) break;
+        layout.push({ type: nt, off: p, size: ns });
         p += ns;
       }
       return src.read(o, size);
@@ -517,7 +543,8 @@ export async function indexMp4(
 ): Promise<IndexResult> {
   const target = opts.targetSeconds ?? 6;
   const warnings: string[] = [];
-  const moov = await loadMoov(src);
+  const layout: TopBox[] = [];
+  const moov = await loadMoov(src, layout);
   const mdv = new DataView(moov.buffer, moov.byteOffset, moov.byteLength);
   const root: Box = { type: "moov", start: 0, body: 8, end: moov.length };
   const mvhd = child(moov, root, "mvhd");
@@ -631,7 +658,11 @@ export async function indexMp4(
     indexBytes: total + segtab.length + init.length + playlist.length,
     warnings,
     indexedAt: new Date().toISOString(),
+    faststart: null,
   };
+  const fs = planFaststart(moov, layout, src.size);
+  if ("why" in fs) warnings.push(`no faststart MP4: ${fs.why}`);
+  else meta.faststart = fs;
 
   return {
     meta,
@@ -666,7 +697,75 @@ export async function indexMp4(
       }
       if (written !== total) throw new Error(`wrote ${written} of ${total} index bytes`);
     },
+    async writeFaststart(sink) {
+      const f = meta.faststart;
+      if (!f) throw new Error("file has no faststart layout");
+      shiftChunkOffsets(moov, moov.length, false);
+      if (f.mdatStart) await sink(await src.read(0, f.mdatStart));
+      for (let o = 0; o < moov.length; o += 1 << 20) await sink(moov.subarray(o, Math.min(moov.length, o + (1 << 20))));
+    },
   };
+}
+
+// ---------------------------------------------------------------- faststart MP4
+
+const MAX_FASTSTART_PREFIX = 1 << 20; // bytes allowed before mdat (normally just ftyp)
+
+/** Decides whether the file can be served with its moov moved in front of the mdat. */
+function planFaststart(moov: Uint8Array, layout: TopBox[], fileSize: number): Faststart | { why: string } {
+  const mdats = layout.filter((b) => b.type === "mdat");
+  const mv = layout.find((b) => b.type === "moov");
+  if (!mv) return { why: "no moov" };
+  if (mdats.length !== 1) return { why: `${mdats.length} mdat boxes` };
+  const mdat = mdats[0];
+  if (mv.off < mdat.off) return { why: "already faststart" };
+  if (mdat.off > MAX_FASTSTART_PREFIX) return { why: "too much data before mdat" };
+  if (mdat.off + mdat.size > fileSize) return { why: "mdat runs past the end of the file" };
+  // Every chunk must lie inside the mdat (nothing else moves with it), and the shifted offsets
+  // must still fit their tables (a 32-bit stco near 4 GB could overflow).
+  const bad = shiftChunkOffsets(moov, moov.length, true, mdat.off, mdat.off + mdat.size);
+  if (bad) return { why: bad };
+  return { headLen: mdat.off + moov.length, mdatStart: mdat.off, mdatSize: mdat.size, size: mdat.off + moov.length + mdat.size };
+}
+
+const STBL_PATH = new Set(["moov", "trak", "mdia", "minf", "stbl"]);
+
+/**
+ * Adds `shift` to every stco/co64 entry. With dryRun, changes nothing and returns why the shift
+ * can't be applied (or null if it can), also checking each offset lies in [lo, hi).
+ */
+function shiftChunkOffsets(moov: Uint8Array, shift: number, dryRun: boolean, lo = 0, hi = Infinity): string | null {
+  const dv = new DataView(moov.buffer, moov.byteOffset, moov.byteLength);
+  let why: string | null = null;
+  const walk = (from: number, to: number) => {
+    let o = from;
+    while (o + 8 <= to && !why) {
+      let size = dv.getUint32(o);
+      const type = String.fromCharCode(moov[o + 4], moov[o + 5], moov[o + 6], moov[o + 7]);
+      let hdr = 8;
+      if (size === 1) { size = Number(dv.getBigUint64(o + 8)); hdr = 16; }
+      else if (size === 0) size = to - o;
+      if (size < hdr || o + size > to) { why = `bad ${type} box in moov`; return; }
+      if (STBL_PATH.has(type)) walk(o + hdr, o + size);
+      else if (type === "stco" || type === "co64") {
+        const wide = type === "co64";
+        const n = dv.getUint32(o + hdr + 4);
+        let p = o + hdr + 8;
+        if (p + n * (wide ? 8 : 4) > o + size) { why = `${type} table runs past its box`; return; }
+        for (let i = 0; i < n; i++, p += wide ? 8 : 4) {
+          const v = wide ? Number(dv.getBigUint64(p)) : dv.getUint32(p);
+          if (dryRun) {
+            if (v < lo || v >= hi) { why = "a chunk lies outside the mdat"; return; }
+            if (!wide && v + shift > 0xffffffff) { why = "32-bit chunk offsets would overflow"; return; }
+          } else if (wide) dv.setBigUint64(p, BigInt(v + shift));
+          else dv.setUint32(p, v + shift);
+        }
+      }
+      o += size;
+    }
+  };
+  walk(0, moov.length);
+  return why;
 }
 
 /** Short, URL-safe token identifying one indexed state of a source file. */

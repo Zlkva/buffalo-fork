@@ -29,7 +29,11 @@ export function route(env: Env, pathname: string): Route | null {
   } catch {
     return null;
   }
-  if (decoded.includes("/../") || decoded.includes("/./") || decoded.includes("\0")) return null;
+  // No path tricks, encoded or not (same rules remora used): control characters, backslashes,
+  // empty segments, "." or ".." segments.
+  if (/[\u0000-\u001f\u007f\\]/.test(decoded) || decoded.includes("//")) return null;
+  if (decoded.split("/").some((seg) => seg === "." || seg === "..")) return null;
+  if (pathname.split("/").some((seg) => /%2f/i.test(seg))) return null; // an encoded "/" inside a name
   if (!prefixes(env).some((p) => decoded.startsWith(p))) return null;
 
   let m = /^(.+)\.mp4$/i.exec(decoded);
